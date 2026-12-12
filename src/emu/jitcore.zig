@@ -291,7 +291,7 @@ pub fn forgetHost(cpu: *Cpu) void {
 pub fn init(cpu: *Cpu) void {
     const st = &cpu.priv.jit;
     askHost(st);
-    st.region_max = max_members;
+    st.region_max = if (options.jit_region_max == 0) max_members else @min(options.jit_region_max, max_members);
     // 0: never (no member counts that many exits)
     st.grow_threshold = if (options.jit_grow == 0) std.math.maxInt(u32) else options.jit_grow;
     // Volatile stores: no memcpy import in the wasm object.

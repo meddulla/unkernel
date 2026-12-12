@@ -96,6 +96,9 @@
 #                  kernel then imports no unkernel.kw_host_jit_*; ignored with KWEMU=).
 #                  Default 1. Use 0 for the unkernel-worker bundle: workerd cannot
 #                  compile wasm from bytes, so the JIT hooks are unused there.
+#   KWEMU_JIT_REGION_MAX=n  most blocks per compiled region (-Dkwemu-jit-region-max; default:
+#                  the most kwemu supports). 1: every module is one block, the same in every
+#                  run, for modules made ahead of time.
 #   KWEMU_STATS=1  build the UP library with -Dkwemu-stats into vendor/build/kwemu-stats
 #                  (what `stats` sets; ignored with KWEMU=)
 #   JOBS=n         parallelism (default: nproc)
@@ -248,6 +251,7 @@ kwemu_obj() {
 		# Always run it: zig build is incremental and keeps libkwemu.a current
 		# (also after a `zig build` or `zig build test` without the JIT option).
 		need_zig
+		if [ -n "${KWEMU_JIT_REGION_MAX:-}" ]; then flags+=("-Dkwemu-jit-region-max=$KWEMU_JIT_REGION_MAX"); fi
 		(cd "$root" && "$zig" build "$(kwemu_jit_flag)" "${flags[@]}" --prefix "$prefix" >&2) || return 1
 		k="$prefix/lib/libkwemu.a"
 	fi
@@ -286,7 +290,7 @@ kernel_stamps() {
 			git -C "$ksrc" --no-optional-locks diff --binary HEAD
 			(cd "$ksrc" && git --no-optional-locks ls-files -z -o --exclude-standard | xargs -0r sha256sum)
 			digest_files "$root" src include build.zig build.zig.zon kernel/patches/llvm kernel/tools/fake-llvm
-			echo "zig $("${zig:-zig}" version 2>/dev/null) jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}"
+			echo "zig $("${zig:-zig}" version 2>/dev/null) jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0} region-max ${KWEMU_JIT_REGION_MAX:-0}"
 		} | sha256sum | cut -c1-12
 	)"
 	when="$({
