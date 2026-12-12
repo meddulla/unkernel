@@ -161,6 +161,11 @@ pub const State = if (enabled) extern struct {
     /// Set by `enter`: the entered block; on return, the block the result
     /// code refers to (a region stores the member it left from).
     cur: u64,
+    /// Set by `enter`: the pool entry being run. Region code reads its
+    /// members' block indices and op numbers from `members` and `member_op`
+    /// at this entry, so the module does not embed block-table positions,
+    /// which differ from one boot to the next (see `memberBlock`).
+    slot: u64,
     /// Regions recompiled with an added block (a block of their page that
     /// got hot / a block they often left towards), and member blocks
     /// compiled.
@@ -486,6 +491,7 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     b.jx.st = s | ref_bit; // referenced (clock)
     cpu.priv.jit.entries += 1;
     cpu.priv.jit.cur = @intFromPtr(b);
+    cpu.priv.jit.slot = s & slot_mask;
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&cpu.priv.jit.zero);
     return pool[s & slot_mask](@intFromPtr(x), @intFromPtr(cpu), irqp, jl);
 }
@@ -602,6 +608,7 @@ pub const W = struct {
     pub const local_tee = 0x22;
     pub const i32_load = 0x28;
     pub const i64_load = 0x29;
+    pub const i32_load16_u = 0x2f;
     pub const i64_store = 0x37;
     pub const i32_const = 0x41;
     pub const i64_const = 0x42;
@@ -1780,9 +1787,7 @@ pub fn Jit(comptime I: type) type {
             rg.cur = m;
             // A member may be entered first: its own state starts afresh.
             I.beginMember(e, all[0..u]);
-            e.get(l_cpu);
-            e.k64(blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block));
-            e.op(W.i64_add);
+            memberBlock(e, m);
             e.set(l_cur);
             e.open(W.loop, W.void_t);
             rg.self = e.nest;
@@ -1809,7 +1814,6 @@ pub fn Jit(comptime I: type) type {
         /// into m; or return to `run` with pc = m's start.
         fn checkedEntry(e: *Emit, rg: *Region, m: usize) void {
             const b = rg.block(m);
-            const at = blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block);
             I.poll(e);
             e.get(l_jl);
             e.k64(b.ninsn);
@@ -1817,19 +1821,23 @@ pub fn Jit(comptime I: type) type {
             e.op(W.i32_or);
             // The same decoded block: its ops have the number they had when
             // this module was emitted (tenured op numbers are never reused).
-            e.get(l_cpu);
+            memberBlock(e, m);
             e.addr();
-            e.mem(W.i32_load, 2, at + @offsetOf(Block, "op"));
-            e.k32(@bitCast(b.op));
+            e.mem(W.i32_load, 2, @offsetOf(Block, "op"));
+            e.k32(0xffff);
+            e.op(W.i32_and);
+            slotRow(e);
+            e.addr();
+            e.mem(W.i32_load16_u, 1, jit_off + @offsetOf(State, "member_op") + 2 * m);
             e.op(W.i32_ne);
             e.op(W.i32_or);
             // Valid under the current fill of its page: the generation the member
             // being run was validated under (l_g), else the generation of one of
             // the two exec-TLB entries of its page's set (like `lookup`).
             const set: u64 = tlb_x_off + 2 * ((b.pc >> 12) % xtlb_sets) * @sizeOf(XTlb) + @offsetOf(XTlb, "gen");
-            e.get(l_cpu);
+            memberBlock(e, m);
             e.addr();
-            e.mem(W.i64_load, 3, at + @offsetOf(Block, "tgen"));
+            e.mem(W.i64_load, 3, @offsetOf(Block, "tgen"));
             e.tee(l_tg);
             e.get(l_g);
             e.op(W.i64_ne);
@@ -1863,6 +1871,38 @@ pub fn Jit(comptime I: type) type {
             e.statInc(Jx.region_hops);
         }
 
+        /// cpu + slot * (one row of `members` or `member_op`), slot being the pool
+        /// entry `enter` runs (i64 on the stack).
+        fn slotRow(e: *Emit) void {
+            e.get(l_cpu);
+            e.get(l_cpu);
+            e.addr();
+            e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "slot"));
+            e.k64(2 * max_members);
+            e.op(W.i64_mul);
+            e.op(W.i64_add);
+        }
+
+        /// The address of member m's block (i64 on the stack), from its index in
+        /// cpu.jit.members[slot][m] at run time. Block-table positions differ from
+        /// one boot to the next, so a module that embedded them would differ too,
+        /// and could not be made ahead of time and reused (a host that cannot
+        /// compile wasm at run time, such as workerd, can only install modules
+        /// it already has).
+        fn memberBlock(e: *Emit, m: usize) void {
+            slotRow(e);
+            e.addr();
+            e.mem(W.i32_load16_u, 1, jit_off + @offsetOf(State, "members") + 2 * m);
+            e.op(W.i64_ext_u);
+            e.k64(@sizeOf(Block));
+            e.op(W.i64_mul);
+            e.get(l_cpu);
+            e.op(W.i64_add);
+            // members holds the block index + 1.
+            e.k64(blocks_off - @sizeOf(Block));
+            e.op(W.i64_add);
+        }
+
         /// Epilogue part: name the member the code leaves from.
         fn regionExit(e: *Emit) void {
             e.get(l_cpu);
@@ -1874,6 +1914,8 @@ pub fn Jit(comptime I: type) type {
 }
 
 comptime {
+    // memberBlock adds blocks_off - sizeof(Block) (members holds index + 1).
+    if (enabled) std.debug.assert(blocks_off >= @sizeOf(Block));
     // TLB index (va >> 8) & dtlb_mask assumes 16-byte entries, a power-of-two
     // count, and read and write TLBs of the same length.
     std.debug.assert(@sizeOf(@typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.child) == 16);
